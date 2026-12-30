@@ -1,0 +1,22 @@
+/target
+/dist
+**/*.rs.bk
+*.log
+/result
+/result-*
+
+# Discord's own font files: they're Discord's, so they never go in the repository.
+/apps/zencord/fonts/rrsans/
+
+# Left over from downloading a crate to vendor it.
+/crates/vendor/*/.cargo-ok
+/crates/vendor/*/.cargo_vcs_info.json
+/crates/vendor/*/Cargo.lock
+
+# Editors and assistants.
+.claude/
+.vscode/
+.idea/
+
+# macOS.
+.DS_Store
