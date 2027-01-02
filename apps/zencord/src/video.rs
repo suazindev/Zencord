@@ -26,7 +26,8 @@ use gstreamer::prelude::*;
 use gstreamer_video::VideoFrameExt;
 
 const FRAME_TAG: &str = "#vframe=";
-/// Frames are scaled down to what Discord shows at most (400×300).
+/// Frames are scaled down to what Discord shows at most (400×300), unless
+/// more of the screen's pixels are asked for (see [`shown_key`]).
 const MAX_W: usize = 400;
 const MAX_H: usize = 300;
 /// Longer clips keep every n-th frame so memory stays bounded.
@@ -36,12 +37,17 @@ const MAX_FRAMES: usize = 150;
 const MAX_THUMB_FRAMES: usize = 75;
 const THUMB_TAG: &str = "@thumb=";
 const EFFECT_TAG: &str = "@effect=";
+const SHOWN_TAG: &str = "@shown=";
+/// Most pixels a frame decoded for its place on screen has (640×400): more
+/// than nearly every GIF is made of, and a long clip stays at ~25 MB.
+const SHOWN_AREA: f32 = 640.0 * 400.0;
 /// Largest size a profile effect layer is decoded to (Discord's are smaller).
 const EFFECT_MAX: (usize, usize) = (640, 1100);
 
 /// The key of profile effect layer `url`'s clip decoded for a card `w` px
 /// wide (rounded up to 64 so cards of nearly the same size share it): the
 /// layer is drawn as wide as the card, so pixels beyond that are never seen.
+/// Nameplates are decoded for the width they're drawn at the same way.
 pub fn effect_key(url: &str, w: f32) -> String {
     let up = ((w.max(64.0) / 64.0).ceil() as usize * 64).min(EFFECT_MAX.0);
     format!("{url}#{EFFECT_TAG}{up}")
@@ -53,6 +59,18 @@ pub fn effect_key(url: &str, w: f32) -> String {
 pub fn thumb_key(url: &str, w: f32, h: f32) -> String {
     let up = |v: f32| ((v.max(32.0) / 32.0).ceil() as usize * 32).min(MAX_W.max(MAX_H));
     format!("{url}{THUMB_TAG}{}x{}", up(w), up(h))
+}
+
+/// The key of `url`'s clip decoded for the `w`×`h` px of the screen it is
+/// drawn at, when that is more than the usual 400×300: on a scaled screen, or
+/// in the picture viewer, a clip of the usual size looked soft. While this
+/// one is being decoded, one of the same file in another size stands in.
+pub fn shown_key(url: &str, w: f32, h: f32) -> std::borrow::Cow<'_, str> {
+    if (w <= MAX_W as f32 && h <= MAX_H as f32) || w * h <= 0.0 {
+        return url.into();
+    }
+    let k = (SHOWN_AREA / (w * h)).sqrt().min(1.0);
+    format!("{url}#{SHOWN_TAG}{}x{}", (w * k).ceil(), (h * k).ceil()).into()
 }
 
 /// (largest width, largest height, most frames) a GIF or MP4 clip is decoded to.
@@ -68,8 +86,11 @@ fn decode_limits_within(key: &str, normal: (usize, usize)) -> (usize, usize, usi
         // As wide as the card; the height follows the picture's shape.
         return (w.clamp(1, EFFECT_MAX.0), EFFECT_MAX.1, MAX_FRAMES);
     }
-    let thumb = fragment.rsplit_once(THUMB_TAG).and_then(|(_, s)| s.split_once('x')).and_then(|(w, h)| Some((w.parse().ok()?, h.trim_end_matches('~').parse().ok()?)));
-    match thumb {
+    let size = |tag: &str| fragment.rsplit_once(tag).and_then(|(_, s)| s.split_once('x')).and_then(|(w, h)| Some((w.parse().ok()?, h.trim_end_matches('~').parse().ok()?)));
+    if let Some((w, h)) = size(SHOWN_TAG) {
+        return (w, h, MAX_FRAMES);
+    }
+    match size(THUMB_TAG) {
         Some((w, h)) => (usize::min(w, MAX_W), usize::min(h, MAX_W), MAX_THUMB_FRAMES),
         None => (normal.0, normal.1, MAX_FRAMES),
     }
@@ -112,12 +133,52 @@ static JOBS: OnceLock<Mutex<Sender<(String, Arc<[u8]>)>>> = OnceLock::new();
 static CTX: OnceLock<egui::Context> = OnceLock::new();
 
 struct Clip {
-    /// Frames kept as they are (small ones: emoji, avatars).
-    frames: Vec<Arc<ColorImage>>,
+    /// Frames kept in full colour (emoji, avatars and stickers).
+    frames: Vec<RgbaFrame>,
     /// Frames packed and compressed (see [`Frames`]); used when not empty.
     packed: Frames,
     /// When each frame ends, in ms from the start (cumulative).
     ends_ms: Vec<u64>,
+}
+
+/// Even at 96 px, 100 frames of one animated emoji take 3.5 MB. Keep
+/// the first frame ready for when it stops playing, and compress the rest
+/// when it pays. Each stands alone so even a jump costs one small decode.
+enum RgbaFrame {
+    Ready(Arc<ColorImage>),
+    Compressed { size: [usize; 2], bytes: Box<[u8]> },
+}
+
+impl RgbaFrame {
+    fn new(img: ColorImage, first: bool) -> Self {
+        if !first && img.pixels.len() >= 1024 {
+            let pixels = bytemuck::cast_slice(&img.pixels);
+            let compressed = lz4_flex::block::compress(pixels);
+            if compressed.len() <= pixels.len() * 3 / 4 {
+                return Self::Compressed { size: img.size, bytes: compressed.into_boxed_slice() };
+            }
+        }
+        Self::Ready(Arc::new(img))
+    }
+
+    fn image(&self) -> Arc<ColorImage> {
+        match self {
+            Self::Ready(img) => img.clone(),
+            Self::Compressed { size, bytes } => {
+                let mut image = ColorImage::new(*size, egui::Color32::TRANSPARENT);
+                // Only ZenCord's own compressed pixels, never the file's.
+                let _ = lz4_flex::block::decompress_into(bytes, bytemuck::cast_slice_mut(&mut image.pixels));
+                Arc::new(image)
+            }
+        }
+    }
+
+    fn byte_size(&self) -> usize {
+        match self {
+            Self::Ready(img) => img.pixels.len() * 4,
+            Self::Compressed { bytes, .. } => bytes.len(),
+        }
+    }
 }
 
 /// A frame stored the way video stores colour: full-size brightness, colour
@@ -584,7 +645,7 @@ fn unpack_pair(luma: [u8; 2], u: u8, v: u8) -> [egui::Color32; 2] {
 /// would be thrown away (a 450-frame GIF held 3× the memory it ends up with).
 #[derive(Default)]
 struct Collected {
-    rgba: Vec<(Arc<ColorImage>, u64)>,
+    rgba: Vec<(RgbaFrame, u64)>,
     packed: Frames,
     in_flight: InFlight,
     /// How long each packed frame shows.
@@ -629,7 +690,7 @@ impl Collected {
             self.packed_ms.push(ms);
             self.in_flight.grew_to(self.packed.byte_size());
         } else {
-            self.rgba.push((Arc::new(img), ms));
+            self.rgba.push((RgbaFrame::new(img, self.rgba.is_empty()), ms));
         }
     }
 
@@ -654,7 +715,7 @@ impl Collected {
             }
             i % keep_every == 0
         };
-        let frames: Vec<Arc<ColorImage>> = self.rgba.into_iter().enumerate().filter_map(|(i, (f, ms))| keep(i, ms).then_some(f)).collect();
+        let frames = self.rgba.into_iter().enumerate().filter_map(|(i, (f, ms))| keep(i, ms).then_some(f)).collect();
         for (i, ms) in self.packed_ms.into_iter().enumerate() {
             keep(i, ms);
         }
@@ -674,7 +735,7 @@ impl Clip {
     /// Frame `idx` (clamped), as pixels to draw.
     fn image(&self, idx: usize) -> Arc<ColorImage> {
         if self.packed.is_empty() {
-            self.frames[idx.min(self.frames.len().saturating_sub(1))].clone()
+            self.frames[idx.min(self.frames.len().saturating_sub(1))].image()
         } else {
             Arc::new(self.packed.with_frame(idx, Packed::unpack))
         }
@@ -700,14 +761,14 @@ impl Clip {
     }
 
     fn byte_size(&self) -> usize {
-        self.frames.iter().map(|f| f.pixels.len() * 4).sum::<usize>() + self.packed.byte_size()
+        self.frames.iter().map(RgbaFrame::byte_size).sum::<usize>() + self.packed.byte_size()
     }
 
     /// This clip with only its first frame (packed, if its frames are: a
     /// third of the memory, or less).
     fn still(&self) -> Clip {
         if self.packed.is_empty() {
-            return Clip { frames: vec![self.image(0)], packed: Frames::default(), ends_ms: vec![0] };
+            return Clip { frames: vec![RgbaFrame::Ready(self.image(0))], packed: Frames::default(), ends_ms: vec![0] };
         }
         let mut packed = Frames::default();
         self.packed.with_frame(0, |first| packed.push(Packed { w: first.w, h: first.h, data: first.data.clone() }));
@@ -721,7 +782,8 @@ enum State {
     Wanted(Instant, u64),
     Decoding,
     /// Decoded, and when it last played (see [`IDLE`]).
-    Ready(Arc<Clip>, Instant),
+    /// For a clip just outside the view, also the frame that asked for it.
+    Ready(Arc<Clip>, Instant, Option<usize>),
     /// Its frames were released: the still, and whether the clip is wanted
     /// again and being decoded.
     Released(Arc<Clip>, bool),
@@ -731,7 +793,7 @@ enum State {
 impl State {
     /// The clip, if it is decoded: it plays now.
     fn play(&mut self) -> Option<Arc<Clip>> {
-        let Self::Ready(clip, played) = self else { return None };
+        let Self::Ready(clip, played, _) = self else { return None };
         *played = Instant::now();
         Some(clip.clone())
     }
@@ -740,6 +802,7 @@ impl State {
 #[derive(Default)]
 pub struct VideoLoader {
     clips: Mutex<HashMap<String, State>>,
+    frame: std::sync::atomic::AtomicUsize,
 }
 
 static LOADER: OnceLock<Arc<VideoLoader>> = OnceLock::new();
@@ -782,9 +845,9 @@ pub fn install(ctx: &egui::Context) {
             });
             let state = match result {
                 Ok(clip) => {
-                    let size = clip.frames.first().map(|f| f.size).or_else(|| clip.packed.size()).unwrap_or_default();
+                    let size = clip.frames.first().map(|f| f.image().size).or_else(|| clip.packed.size()).unwrap_or_default();
                     log::debug!("anim: {} decoded, {} frames at {}x{}, {} KB", crate::net_images::log_url(&key), clip.len(), size[0], size[1], clip.byte_size() / 1024);
-                    State::Ready(Arc::new(clip), Instant::now())
+                    State::Ready(Arc::new(clip), Instant::now(), None)
                 }
                 Err(e) => {
                     log::debug!("animation decode failed for {}: {e}", crate::net_images::log_url(&key));
@@ -850,7 +913,7 @@ pub fn clip_key(url: &str) -> std::borrow::Cow<'_, str> {
 
 /// Where a clip's file is: its key without what [`clip_key`] added (a file
 /// already in memory, `bytes://…`, is only found under its exact name).
-fn clip_source(key: &str) -> &str {
+pub(crate) fn clip_source(key: &str) -> &str {
     let path = key.split('#').next().unwrap_or(key);
     if path.ends_with(".gif?") || path.ends_with(".gif&") {
         &path[..path.len() - 1]
@@ -885,6 +948,9 @@ fn playing() -> std::sync::MutexGuard<'static, Playing> {
 /// The main window's next frame is about to be made: what plays in it will
 /// say so again.
 pub fn new_frame() {
+    if let Some(loader) = LOADER.get() {
+        loader.frame.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    }
     *playing() = Playing::default();
 }
 
@@ -991,6 +1057,13 @@ pub fn has_decoders() -> bool {
     })
 }
 
+/// The application's context as tests have it: the one [`frame_uri`] asks.
+#[cfg(test)]
+pub fn context_for_tests() -> egui::Context {
+    install(&egui::Context::default());
+    CTX.get().expect("just installed").clone()
+}
+
 /// The clip could not be decoded (a codec Windows doesn't have, a broken file).
 pub fn failed(url: &str) -> bool {
     let Some(loader) = LOADER.get() else { return false };
@@ -1012,17 +1085,31 @@ pub fn split_frame_uri(uri: &str) -> Option<(&str, usize)> {
 /// (None until then: show the still thumbnail). Starts the download and
 /// decode on first call, and schedules the next redraw while playing.
 pub fn current_frame(ctx: &egui::Context, url: &str, playing: bool) -> Option<String> {
-    frame_of(ctx, url, playing, None)
+    frame_of(ctx, url, playing, Clock::Shared)
 }
 
 /// [`current_frame`] for a clip on a clock of its own (a profile effect's
 /// layer): the frame `at_ms` into it, going round again when `looped` and
 /// staying on its last frame when not.
 pub fn frame_at(ctx: &egui::Context, url: &str, at_ms: u64, looped: bool) -> Option<String> {
-    frame_of(ctx, url, true, Some((at_ms, looped)))
+    frame_of(ctx, url, true, Clock::Own(at_ms, looped))
 }
 
-fn frame_of(ctx: &egui::Context, url: &str, playing: bool, own_clock: Option<(u64, bool)>) -> Option<String> {
+/// Chat lays out another 600 points above and below the view. Have those
+/// clips ready for scrolling, but don't wake the window and read every
+/// frame of each one into RAM while nobody can see it.
+pub fn nearby_frame(url: &str) -> Option<String> {
+    frame_of(CTX.get()?, url, true, Clock::Nearby)
+}
+
+#[derive(Clone, Copy)]
+enum Clock {
+    Shared,
+    Nearby,
+    Own(u64, bool),
+}
+
+fn frame_of(ctx: &egui::Context, url: &str, playing: bool, clock: Clock) -> Option<String> {
     let loader = LOADER.get()?;
     let key = clip_key(url);
     let url = key.as_ref();
@@ -1036,9 +1123,12 @@ fn frame_of(ctx: &egui::Context, url: &str, playing: bool, own_clock: Option<(u6
     let look = {
         let mut clips = loader.clips.lock().ok()?;
         match clips.get_mut(url) {
-            Some(State::Ready(c, played)) => {
+            Some(State::Ready(c, played, nearby)) => {
                 if playing {
                     *played = Instant::now();
+                    if matches!(clock, Clock::Nearby) {
+                        *nearby = Some(loader.frame.load(std::sync::atomic::Ordering::Relaxed));
+                    }
                 }
                 Look::Clip(c.clone(), false)
             }
@@ -1051,7 +1141,7 @@ fn frame_of(ctx: &egui::Context, url: &str, playing: bool, own_clock: Option<(u6
             None | Some(State::Wanted(..)) if !playing => Look::Wait(None),
             // A clip on a clock of its own (a profile effect) plays when
             // asked: the card it is on was opened on purpose.
-            None if own_clock.is_some() => Look::Start,
+            None if matches!(clock, Clock::Own(..)) => Look::Start,
             None => {
                 clips.insert(url.to_string(), State::Wanted(Instant::now(), ctx.cumulative_pass_nr()));
                 Look::Wait(Some(SETTLE))
@@ -1071,6 +1161,11 @@ fn frame_of(ctx: &egui::Context, url: &str, playing: bool, own_clock: Option<(u6
             Some(State::Decoding | State::Failed(_)) => Look::Wait(None),
         }
     };
+    // While this size is being decoded, another one of the same file shows.
+    let meanwhile = || {
+        let other = (!matches!(clock, Clock::Own(..))).then(|| loader.other_size(url)).flatten()?;
+        frame_of(ctx, &other, playing, clock)
+    };
     let clip = match look {
         Look::Clip(c, redecode) => {
             // Its frames were released and it plays again: decode it again
@@ -1084,12 +1179,12 @@ fn frame_of(ctx: &egui::Context, url: &str, playing: bool, own_clock: Option<(u6
             if let Some(after) = again {
                 ctx.request_repaint_after(after);
             }
-            return None;
+            return meanwhile();
         }
         Look::Start => {
             // Asking for frame 0 fetches the file and starts decoding.
             let _ = ctx.try_load_image(&format!("{url}{FRAME_TAG}0"), SizeHint::default());
-            return None;
+            return meanwhile();
         }
     };
     let total = *clip.ends_ms.last()?;
@@ -1097,13 +1192,16 @@ fn frame_of(ctx: &egui::Context, url: &str, playing: bool, own_clock: Option<(u6
         return Some(format!("{url}{FRAME_TAG}0"));
     }
     let t = (ctx.input(|i| i.time) * 1000.0) as u64;
-    let (idx, tick) = match own_clock {
+    let (idx, tick) = match clock {
+        // The same clip can also be in view. Keep the picture already in
+        // its texture rather than winding that copy back to frame zero.
+        Clock::Nearby => return Some(format!("{url}{FRAME_TAG}{}", crate::net_images::shown_frame(url).unwrap_or(0))),
         // Played through: its last frame, and nothing more to wake for.
-        Some((at, false)) if at >= total => return Some(format!("{url}{FRAME_TAG}{}", clip.len() - 1)),
-        Some((at, _)) => clip.frame_at(at % total, t),
-        None => clip.frame_at(t % total, t),
+        Clock::Own(at, false) if at >= total => return Some(format!("{url}{FRAME_TAG}{}", clip.len() - 1)),
+        Clock::Own(at, _) => clip.frame_at(at % total, t),
+        Clock::Shared => clip.frame_at(t % total, t),
     };
-    if own_clock.is_none() && CTX.get() == Some(ctx) {
+    if matches!(clock, Clock::Shared) && CTX.get() == Some(ctx) {
         let mut playing = self::playing();
         if !playing.clips.iter().any(|c| c == url) {
             playing.clips.push(url.to_string());
@@ -1161,9 +1259,11 @@ pub fn release_idle() {
     // (Clips only glimpsed in passing, never started.)
     clips.retain(|_, s| !matches!(s, State::Wanted(since, _) if since.elapsed() >= IDLE));
     let mut kept = IN_FLIGHT.load(std::sync::atomic::Ordering::Relaxed);
+    let frame = loader.frame.load(std::sync::atomic::Ordering::Relaxed);
+    let mut latest = None;
     let mut playing = Vec::new();
     for (key, state) in clips.iter_mut() {
-        let State::Ready(clip, played) = state else { continue };
+        let State::Ready(clip, played, nearby) = state else { continue };
         if clip.len() <= 1 {
             continue;
         }
@@ -1172,9 +1272,14 @@ pub fn release_idle() {
             continue;
         }
         kept += clip.byte_size();
-        playing.push((*played, key.clone()));
+        latest = latest.max(Some(*played));
+        // A nearby GIF doesn't tick between layouts. The sweep can run
+        // before chat has asked for it again, so count the last layout too.
+        // Otherwise every sweep can throw away a clip and fetch it again.
+        if !in_layout(frame, *nearby) {
+            playing.push((*played, key.clone()));
+        }
     }
-    let latest = playing.iter().map(|(t, _)| *t).max();
     let mut unseen: Vec<_> = playing.into_iter().filter(|(t, _)| latest.is_some_and(|l| l.duration_since(*t) >= UNSEEN)).collect();
     unseen.sort_unstable();
     for (_, key) in unseen {
@@ -1182,7 +1287,7 @@ pub fn release_idle() {
             break;
         }
         if let Some(state) = clips.get_mut(&key) {
-            if let State::Ready(clip, _) = state {
+            if let State::Ready(clip, ..) = state {
                 kept -= clip.byte_size();
                 *state = State::Released(Arc::new(clip.still()), false);
             }
@@ -1190,7 +1295,20 @@ pub fn release_idle() {
     }
 }
 
+fn in_layout(frame: usize, nearby: Option<usize>) -> bool {
+    nearby.is_some_and(|seen| frame.wrapping_sub(seen) <= 1)
+}
+
 impl VideoLoader {
+    /// The key of a clip that is decoded, of the same file as `key`'s but for
+    /// another place on screen (see [`shown_key`]; the usual size counts too).
+    fn other_size(&self, key: &str) -> Option<String> {
+        let file = |key: &str| (!key.contains(THUMB_TAG) && !key.contains(EFFECT_TAG)).then(|| clip_source(key).to_string());
+        let this = file(key)?;
+        let clips = self.clips.lock().ok()?;
+        clips.iter().find(|(k, s)| matches!(s, State::Ready(..)) && k.as_str() != key && k.starts_with(&this) && file(k).as_ref() == Some(&this)).map(|(k, _)| k.clone())
+    }
+
     /// Decode a released clip again. Its file may have to come back from
     /// disk first: then this is simply tried again on the next frame.
     fn redecode(&self, ctx: &egui::Context, url: &str) {
@@ -1215,7 +1333,7 @@ impl ImageLoader for VideoLoader {
         {
             let clips = self.clips.lock().map_err(|_| LoadError::Loading("poisoned".into()))?;
             match clips.get(base) {
-                Some(State::Ready(c, _) | State::Released(c, _)) => {
+                Some(State::Ready(c, ..) | State::Released(c, _)) => {
                     return Ok(ImagePoll::Ready { image: c.image(idx) });
                 }
                 Some(State::Decoding) => return Ok(ImagePoll::Pending { size: None }),
@@ -1260,7 +1378,7 @@ impl ImageLoader for VideoLoader {
             .map(|c| {
                 c.values()
                     .map(|s| match s {
-                        State::Ready(clip, _) | State::Released(clip, _) => clip.byte_size(),
+                        State::Ready(clip, ..) | State::Released(clip, _) => clip.byte_size(),
                         _ => 0,
                     })
                     .sum()
@@ -1361,7 +1479,7 @@ unsafe fn audio_stream_to_play(reader: &windows::Win32::Media::MediaFoundation::
 #[cfg(windows)]
 fn enabled_audio_track_at(url: &str) -> Option<(usize, usize, u32)> {
     let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().ok()?;
-    let client = reqwest::Client::builder().timeout(std::time::Duration::from_secs(10)).build().ok()?;
+    let client = discord::trust::client().timeout(std::time::Duration::from_secs(10)).build().ok()?;
     enabled_audio_track(&mut |at, len| {
         rt.block_on(async {
             let range = format!("bytes={at}-{}", at + len.max(1) as u64 - 1);
@@ -2043,15 +2161,19 @@ fn read_frames<Picture>(
                 };
                 // The real row pitch comes from the 2-D buffer; padded rows are
                 // why a wrong guess shows up as diagonal stripes.
-                let img = if let Ok(b2) = windows::core::Interface::cast::<IMF2DBuffer>(&buf) {
-                    let mut scan0 = std::ptr::null_mut::<u8>();
-                    let mut pitch = 0i32;
+                let img = if let Ok(b2) = windows::core::Interface::cast::<IMF2DBuffer2>(&buf) {
+                    let (mut scan0, mut start) = (std::ptr::null_mut::<u8>(), std::ptr::null_mut::<u8>());
+                    let (mut pitch, mut size) = (0i32, 0u32);
                     // (Only to be read: the graphics card needn't have it back.)
-                    match windows::core::Interface::cast::<IMF2DBuffer2>(&buf) {
-                        Ok(b2) => b2.Lock2DSize(MF2DBuffer_LockFlags_Read, &mut scan0, &mut pitch, &mut std::ptr::null_mut(), &mut 0),
-                        Err(_) => b2.Lock2D(&mut scan0, &mut pitch),
+                    b2.Lock2DSize(MF2DBuffer_LockFlags_Read, &mut scan0, &mut pitch, &mut start, &mut size).map_err(e)?;
+                    // The first and the last row that are read below: both in
+                    // what is locked, or the picture isn't as big as it says.
+                    let (last, bytes) = if yuv.is_some() { (h + (ay + ah - 1) / 2, w) } else { (ay + ah - 1, w * 4) };
+                    let rows = [0, last as isize * pitch as isize].map(|row| scan0 as isize - start as isize + row);
+                    if rows.iter().any(|row| *row < 0 || *row as usize + bytes > size as usize) {
+                        let _ = b2.Unlock2D();
+                        return Err("the decoder's picture is smaller than it should be".into());
                     }
-                    .map_err(e)?;
                     // Row `y` from the top, `len` bytes: `pitch` bytes on from
                     // the one above (negative: stored bottom-up).
                     let line = |y: usize, len: usize| std::slice::from_raw_parts(scan0.offset(y as isize * pitch as isize), len);
@@ -2752,7 +2874,7 @@ fn decode_lottie(bytes: &[u8], key: &str) -> Result<Clip, String> {
     let to_image = |px: tiny_skia::Pixmap| ColorImage::from_rgba_premultiplied([px.width() as usize, px.height() as usize], px.data());
     if still {
         let px = anim.render(anim.ip, size).ok_or("could not draw the sticker")?;
-        return Ok(Clip { frames: vec![Arc::new(to_image(px))], packed: Frames::default(), ends_ms: vec![0] });
+        return Ok(Clip { frames: vec![RgbaFrame::Ready(Arc::new(to_image(px)))], packed: Frames::default(), ends_ms: vec![0] });
     }
     // 60 fps files are drawn at 30: every second frame.
     let step = (anim.fr / 30.0).max(1.0);
@@ -2760,7 +2882,7 @@ fn decode_lottie(bytes: &[u8], key: &str) -> Result<Clip, String> {
     let (mut frames, mut ends_ms) = (Vec::with_capacity(count), Vec::with_capacity(count));
     for k in 0..count {
         let px = anim.render(anim.ip + k as f64 * step, size).ok_or("could not draw the sticker")?;
-        frames.push(Arc::new(to_image(px)));
+        frames.push(RgbaFrame::Ready(Arc::new(to_image(px))));
         ends_ms.push((((k + 1) as f64 * step / anim.fr) * 1000.0).round() as u64);
     }
     Ok(Clip { frames, packed: Frames::default(), ends_ms })
@@ -2773,7 +2895,7 @@ fn decode_apng(bytes: &[u8], limits: (usize, usize, usize)) -> Result<Clip, Stri
     if !decoder.is_apng().map_err(|e| e.to_string())? {
         let img = crate::net_images::decode_limited(bytes).map_err(|e| e.to_string())?.into_rgba8();
         let (w, h) = (img.width() as usize, img.height() as usize);
-        return Ok(Clip { frames: vec![Arc::new(scale_within(w, h, img.into_raw(), limits.0, limits.1))], packed: Frames::default(), ends_ms: vec![1000] });
+        return Ok(Clip { frames: vec![RgbaFrame::Ready(Arc::new(scale_within(w, h, img.into_raw(), limits.0, limits.1)))], packed: Frames::default(), ends_ms: vec![1000] });
     }
     let decoder = limited(decoder)?;
     decode_frames(decoder.apng().map_err(|e| e.to_string())?.into_frames(), apng_frame_count(bytes), limits)
@@ -3646,6 +3768,89 @@ mod tests {
         assert_eq!(clip_source(&key), url);
         let frame = format!("{key}{FRAME_TAG}12");
         assert_eq!(split_frame_uri(&frame), Some((key.as_str(), 12)));
+    }
+
+    #[test]
+    fn clips_decode_for_their_place_on_screen() {
+        // Up to Discord's 400×300 the clip is the one everything shares.
+        let (clip, gif) = ("https://media.example/a.mp4", "https://a/x.gif");
+        assert_eq!(shown_key(clip, 400.0, 225.0), clip);
+        assert_eq!(decode_limits(clip), (400, 300, MAX_FRAMES));
+        // On a screen at 125 %: as many pixels as it covers.
+        let key = shown_key(clip, 500.0, 281.25);
+        assert_eq!(decode_limits(&key), (500, 282, MAX_FRAMES));
+        assert_eq!(clip_source(&key), clip);
+        // A large one keeps its shape, with a bound on its pixels.
+        let (w, h, _) = decode_limits(&shown_key(clip, 1600.0, 900.0));
+        assert!(w * h <= 260_000 && (w as f32 / h as f32 - 16.0 / 9.0).abs() < 0.02, "{w}x{h}");
+        // A GIF file's key: found again, and never one egui plays itself.
+        let key = shown_key(gif, 500.0, 400.0);
+        let key = clip_key(&key);
+        assert_eq!(decode_limits_within(&key, EFFECT_MAX), (500, 400, MAX_FRAMES));
+        assert_eq!(clip_source(&key), gif);
+        assert!(!egui_plays(&format!("{key}{FRAME_TAG}3")));
+        assert_eq!(clip_key(&key), key);
+    }
+
+    #[test]
+    fn a_nearby_clip_stays_ready_without_running_the_clock() {
+        let _ctx = context_for_tests();
+        let key = "bytes://test/nearby";
+        let mut frames = Collected::default();
+        for color in [egui::Color32::BLACK, egui::Color32::WHITE] {
+            frames.push(ColorImage::new([4, 4], color), 50);
+        }
+        let clip = Arc::new(frames.into_clip(2).unwrap());
+        let loader = LOADER.get().unwrap();
+        let before = Instant::now();
+        loader.clips.lock().unwrap().insert(key.into(), State::Ready(clip.clone(), before - Duration::from_millis(1), None));
+        let uri = nearby_frame(key).unwrap();
+        assert_eq!(split_frame_uri(&uri), Some((key, 0)));
+        assert!(!playing().clips.iter().any(|c| c == key));
+        let ready = loader.clips.lock().unwrap().remove(key).unwrap();
+        let State::Ready(c, at, nearby) = ready else { panic!("clip was released") };
+        assert!(Arc::ptr_eq(&c, &clip) && at >= before);
+        let frame = loader.frame.load(std::sync::atomic::Ordering::Relaxed);
+        assert!(in_layout(frame, nearby));
+        assert!(in_layout(frame + 1, nearby));
+        assert!(!in_layout(frame + 2, nearby));
+    }
+
+    #[test]
+    fn another_size_stands_in_until_a_clip_is_decoded() {
+        let loader = VideoLoader::default();
+        let clip = "https://media.example/a.mp4";
+        let large = shown_key(clip, 600.0, 338.0).into_owned();
+        assert_eq!(loader.other_size(&large), None);
+        let ready = || State::Ready(Arc::new(Clip { frames: Vec::new(), packed: Frames::default(), ends_ms: vec![10] }), Instant::now(), None);
+        for key in [format!("{clip}?x"), format!("{clip}#{THUMB_TAG}64x64"), large.clone()] {
+            loader.clips.lock().unwrap().insert(key, ready());
+        }
+        assert_eq!(loader.other_size(&large), None, "another file, a picker's tile and the clip itself don't count");
+        loader.clips.lock().unwrap().insert(clip.into(), ready());
+        assert_eq!(loader.other_size(&large).as_deref(), Some(clip));
+        assert_eq!(loader.other_size(clip), Some(large));
+    }
+
+    #[test]
+    fn small_animations_keep_every_colour_and_delay() {
+        let frame = |i: u8| {
+            let mut img = ColorImage::new([96, 96], egui::Color32::TRANSPARENT);
+            img.pixels[200..500].fill(egui::Color32::from_rgba_premultiplied(i, 20, 10, 100));
+            img
+        };
+        let mut frames = Collected::default();
+        for i in 0..60 {
+            frames.push(frame(i), 40);
+        }
+        let clip = frames.into_clip(60).unwrap();
+        assert!(clip.byte_size() < 96 * 96 * 4 * 5);
+        assert_eq!(clip.len(), 60);
+        assert_eq!(clip.ends_ms[59], 2400);
+        for i in [59, 3, 0, 21, 7, 60] {
+            assert_eq!(*clip.image(i), frame(i.min(59) as u8));
+        }
+        assert!(Arc::ptr_eq(&clip.still().image(0), &clip.image(0)));
     }
 
     #[test]

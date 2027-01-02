@@ -142,6 +142,22 @@ pub fn split(bio: &str) -> (&str, &str) {
     }
 }
 
+/// `bio` without its hidden banner, and that banner's code ("" without one). Colours
+/// stay: they are FakeProfileThemes' as well.
+pub fn take_banner(bio: &str) -> (String, String) {
+    let (text, code) = split(bio);
+    let (Some(open), Some(Look { banner: Some(_), .. })) = (code.find('\u{E007B}'), read(bio)) else { return (bio.to_string(), String::new()) };
+    let end = code[open..].find('\u{E007D}').map_or(code.len(), |at| open + at + '\u{E007D}'.len_utf8());
+    let rest = format!("{}{}", &code[..open], &code[end..]);
+    (join(text, &rest), code[open..end].to_string())
+}
+
+/// `bio`, which may end in hidden colours, with the banner [`take_banner`] took.
+pub fn with_banner(bio: &str, banner: &str) -> String {
+    let (text, code) = split(bio);
+    if banner.is_empty() { bio.to_string() } else { join(text, &format!("{code}{banner}")) }
+}
+
 /// The bio that shows `text` and says `code`.
 pub fn join(text: &str, code: &str) -> String {
     let text = text.trim();
@@ -215,6 +231,18 @@ mod tests {
         assert_eq!(join(split(&bio).0, &look.code()), bio);
         assert_eq!(join("", &look.code()), look.code());
         assert_eq!(join(split(&bio).0, ""), "Hola 🦀");
+    }
+
+    #[test]
+    fn a_banner_and_colours_are_told_apart() {
+        let banner = tags("{i/a.png}");
+        for before in ["hi".to_string(), format!("hi {}", tags("[#000001,#000002]")), String::new()] {
+            let bio = with_banner(&before, &banner);
+            assert_eq!(read(&bio).unwrap().banner.as_deref(), Some("https://i.imgur.com/a.png"));
+            assert_eq!(take_banner(&bio), (before.clone(), banner.clone()));
+            assert_eq!(take_banner(&before), (before.clone(), String::new()));
+            assert_eq!(with_banner(&before, ""), before);
+        }
     }
 
     #[test]

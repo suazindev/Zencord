@@ -2,6 +2,7 @@
 //! memory, the first three on a podium in gold, silver and bronze, and the
 //! window that asks before you're on it (see `ram_board.rs`).
 
+use std::borrow::Cow;
 use std::time::{Duration, Instant};
 
 use super::button::{Alert, Button, Size};
@@ -18,7 +19,7 @@ use eframe::egui::{self, epaint::Shadow, epaint::TextShape, pos2, vec2, Align2, 
 const FRESH: Duration = Duration::from_secs(5 * 60);
 const MINUTE: Duration = Duration::from_secs(60);
 /// After a report that didn't get through.
-const PAUSE: Duration = Duration::from_secs(30 * 60);
+const PAUSE: Duration = Duration::from_secs(60 * 60);
 /// Discord's two answers on the way to joining.
 const LOOK: &str = "ram:look";
 const AGREE: &str = "ram:agree";
@@ -47,8 +48,10 @@ pub struct RamBoard {
     board: Option<Board>,
     asked: Option<Instant>,
     failed: bool,
-    /// The list picked (this system's at first).
+    /// The list picked (this system's at first), and whether it's the one
+    /// with averages below 10 MB on it too.
     system: Option<System>,
+    any: bool,
     joining: Option<Joining>,
     /// "Leave" asks, and then waits for the site.
     leaving: Option<bool>,
@@ -56,6 +59,8 @@ pub struct RamBoard {
     dropped: bool,
     measured: Option<Instant>,
     paused: Option<Instant>,
+    /// When the last report went out (Unix seconds).
+    reported: u64,
 }
 
 impl ZenCord {
@@ -65,6 +70,19 @@ impl ZenCord {
         self.prefs.ram_board.iter().find(|own| own.id == me)
     }
 
+    /// You with your record, once one went out.
+    fn ram_board_you(&self, any: bool) -> Option<Person> {
+        let own = self.ram_board_me().filter(|own| own.sent > 0)?;
+        Some(Person::you(self.store.me.as_ref()?, own.record(any)?))
+    }
+
+    /// A system's list, with you where your record belongs.
+    fn ram_board_list(&self, system: System, any: bool) -> Option<Cow<'_, List>> {
+        let list = self.ram_board.board.as_ref()?.of(system, any);
+        let you = self.ram_board_you(any).filter(|_| system == System::HERE);
+        Some(you.map_or(Cow::Borrowed(list), |you| list.with_you(you)))
+    }
+
     /// Every frame: once a minute, while you're on the leaderboard and
     /// ZenCord's window is open, it's measured.
     pub fn ram_board_tick(&mut self, ctx: &egui::Context) {
@@ -72,11 +90,28 @@ impl ZenCord {
         let Some(me) = self.ram_board_me().map(|own| own.id) else { return };
         // (The first minute after a start isn't a usual one.)
         let last = *self.ram_board.measured.get_or_insert_with(Instant::now);
-        if last.elapsed() < MINUTE || self.do_not_track() || self.is_out_of_sight(ctx) || crate::hibernate::active() {
+        if last.elapsed() < MINUTE || self.do_not_track() {
+            return;
+        }
+        if self.is_out_of_sight(ctx) || crate::hibernate::active() {
+            // (A record set just before doesn't wait until the window is back.)
+            self.ram_board_report(me);
             return;
         }
         self.ram_board.measured = Some(Instant::now());
         self.backend.send(Command::RamBoard(Ask::Measure { me }));
+    }
+
+    /// Your record goes out if it's due.
+    fn ram_board_report(&mut self, me: Id) {
+        if self.ram_board.paused.is_some_and(|at| at.elapsed() < PAUSE) {
+            return;
+        }
+        let now = crate::app::now_ms() / 1000;
+        let Some((mb, low)) = self.ram_board_me().filter(|own| own.id == me && own.due(now)).and_then(Own::records) else { return };
+        self.ram_board.paused = Some(Instant::now());
+        self.ram_board.reported = now;
+        self.backend.send(Command::RamBoard(Ask::Report { me, mb, low }));
     }
 
     pub fn ram_board_told(&mut self, told: Told) {
@@ -90,34 +125,30 @@ impl ZenCord {
                 self.ram_board.failed = true;
             }
             Told::Measured(me, mb) => {
-                let now = crate::app::now_ms() / 1000;
-                let paused = self.ram_board.paused.is_some_and(|at| at.elapsed() < PAUSE);
                 let Some(own) = self.prefs.ram_board.iter_mut().find(|own| own.id == me) else { return };
-                own.add(mb);
-                let (mb, due) = (own.mb, own.due(now) && !paused);
-                if own.minutes % 10 == 0 {
+                let before = (own.record(false), own.record(true));
+                own.add(mb, crate::app::now_ms() / 1000);
+                if own.minutes % 10 == 0 || (own.record(false), own.record(true)) != before {
                     self.save_prefs();
                 }
-                if due {
-                    self.ram_board.paused = Some(Instant::now());
-                    self.backend.send(Command::RamBoard(Ask::Report { me, mb }));
-                }
+                self.ram_board_report(me);
             }
             Told::Reported(me, Ok(true)) => {
                 if let Some(own) = self.prefs.ram_board.iter_mut().find(|own| own.id == me) {
-                    own.sent = crate::app::now_ms() / 1000;
+                    // (Not now: a record set since then hasn't gone out.)
+                    own.sent = self.ram_board.reported;
                 }
                 self.ram_board.paused = None;
                 self.save_prefs();
             }
-            Told::Reported(_, Err(e)) => log::warn!("ram board: the average didn't get through: {e}"),
+            Told::Reported(_, Err(e)) => log::warn!("ram board: the record didn't get through: {e}"),
             Told::Reported(me, Ok(false)) | Told::Left(me, Ok(false)) => {
                 self.ram_board.leaving = None;
                 self.ram_board.dropped = true;
                 self.ram_board_forget(me);
             }
             Told::Joined(me, Ok(())) => {
-                self.ram_board = RamBoard { board: self.ram_board.board.take(), asked: self.ram_board.asked, system: self.ram_board.system, ..Default::default() };
+                self.ram_board = RamBoard { board: self.ram_board.board.take(), asked: self.ram_board.asked, system: self.ram_board.system, any: self.ram_board.any, ..Default::default() };
                 self.prefs.ram_board.retain(|own| own.id != me);
                 self.prefs.ram_board.push(Own::new(me));
                 self.save_prefs();
@@ -142,10 +173,7 @@ impl ZenCord {
         self.prefs.ram_board.retain(|own| own.id != me);
         self.save_prefs();
         if let Some(board) = &mut self.ram_board.board {
-            let list = &mut board.lists[System::HERE as usize];
-            let before = list.top.len();
-            list.top.retain(|p| p.id != me);
-            list.people = list.people.saturating_sub((before - list.top.len()) as u32);
+            board.forget(System::HERE, me);
         }
     }
 
@@ -190,59 +218,92 @@ impl ZenCord {
         if let Some(i) = super::server_settings::tabs(ui, t, &System::ALL.map(System::name), system as usize) {
             self.ram_board.system = Some(System::ALL[i]);
         }
-        ui.add_space(20.0);
-        let own = self.ram_board_me().filter(|_| system == System::HERE).cloned();
-        let me = own.as_ref().map(|own| own.id);
-        match &self.ram_board.board {
-            Some(board) => {
-                let list = board.of(system);
-                podium(ui, t, list, me);
+        ui.add_space(16.0);
+        self.ram_board_category(ui, t);
+        ui.add_space(16.0);
+        let any = self.ram_board.any;
+        let me = self.ram_board_me().filter(|_| system == System::HERE).map(|own| own.id);
+        let mut again = false;
+        match self.ram_board_list(system, any) {
+            Some(list) => {
+                podium(ui, t, &list, me);
                 ui.add_space(16.0);
-                rows(ui, t, list, me);
-                if let (Some(own), Some(user)) = (own.filter(|own| own.sent > 0), &self.store.me) {
-                    if let Some(place @ Place::About(_)) = list.place(own.id, own.mb) {
+                rows(ui, t, &list, me);
+                if let Some(you) = self.ram_board_you(any).filter(|you| me == Some(you.id)) {
+                    if let Some(place @ Place::About(_)) = list.place(you.id, you.mb) {
                         ui.add_space(8.0);
                         let (r, _) = ui.allocate_exact_size(vec2(ui.available_width(), ROW_H), Sense::hover());
-                        let person = Person::new(own.id, user.display_name(), own.mb);
-                        row(ui, t, r, &said(place), &person, Some(super::avatar_uri(user, 64, false)), true, 0.0);
+                        row(ui, t, r, &said(place), &you, true, 0.0);
                     }
                 }
             }
             None if self.ram_board.failed => {
                 ui.label(RichText::new(tr("Couldn't load the leaderboard.")).size(14.0).color(t.text_muted));
                 ui.add_space(8.0);
-                if Button::secondary("Try again").size(Size::Sm).show(ui, t).clicked() {
-                    self.ram_board.failed = false;
-                    self.ram_board.asked = None;
-                }
+                again = Button::secondary("Try again").size(Size::Sm).show(ui, t).clicked();
             }
             None => super::chat_placeholder::tiles(ui, t.text_normal, vec2(ui.available_width(), ROW_H), 4.0, 8, 8.0),
         }
+        if again {
+            self.ram_board.failed = false;
+            self.ram_board.asked = None;
+        }
         ui.add_space(20.0);
-        let how = tr("The average of the last hours with ZenCord's window open, counted like Memory in the Process Viewer. Each system counts memory differently, so each has its own list.");
+        let how = tr("Everybody is listed with their record: the lowest their average has ever been. The average goes over the last hours with ZenCord's window open, counted like Memory in the Process Viewer. Each system counts memory differently, so each has its own list.");
         ui.add(egui::Label::new(RichText::new(how).size(12.0).color(t.text_muted)).wrap());
         self.ram_board_windows(ui.ctx(), t);
     }
 
-    /// Whether you're on it, your average, and the button to change that.
+    /// Which averages count, and the dropdown for that.
+    fn ram_board_category(&mut self, ui: &mut Ui, t: &Theme) {
+        const W: f32 = 190.0;
+        let any = &mut self.ram_board.any;
+        let names = ["10 MB and up", "Any number"].map(tr);
+        let note = if *any { "Every average counts here, also those below 10 MB." } else { "Averages below 10 MB don't count in this list. Pick “Any number” to see them too." };
+        let width = (ui.available_width() - W - 16.0).max(80.0);
+        let note = ui.painter().layout(tr(note).to_string(), FontId::proportional(14.0), t.text_normal, width);
+        let (r, _) = ui.allocate_exact_size(vec2(ui.available_width(), note.size().y.max(40.0)), Sense::hover());
+        ui.painter().galley(pos2(r.left(), r.center().y - note.size().y / 2.0), note, t.text_normal);
+        let field = Rect::from_center_size(pos2(r.right() - W / 2.0, r.center().y), vec2(W, 40.0));
+        let mut ui = ui.new_child(egui::UiBuilder::new().max_rect(field));
+        crate::ui::select::Select::from_id_salt("ram_board_category").width(W).selected_text(names[usize::from(*any)]).show_ui(&mut ui, |ui| {
+            for (value, name) in [false, true].into_iter().zip(names) {
+                crate::ui::select::option_value(ui, any, value, name);
+            }
+        });
+    }
+
+    /// Whether you're on it, your record, and the button to change that.
     fn ram_board_own(&mut self, ui: &mut Ui, t: &Theme) {
         let Some(user) = self.store.me.clone() else { return };
         let (joined, saved) = (self.ram_board_me().is_some(), self.ram_board_me().cloned().unwrap_or_else(|| Own::new(user.id)));
-        let place = self.ram_board.board.as_ref().filter(|_| saved.sent > 0).and_then(|b| b.of(System::HERE).place(user.id, saved.mb));
-        let people = self.ram_board.board.as_ref().map_or(0, |b| b.of(System::HERE).people);
+        let any = self.ram_board.any;
+        let (record, place, people) = {
+            let list = self.ram_board_list(System::HERE, any);
+            let list = list.as_deref();
+            // (The one on the list can be from another PC.)
+            let listed = list.and_then(|list| list.top.iter().find(|p| p.id == user.id)).map(|p| p.mb);
+            let record = saved.record(any).map(|record| record.mb).into_iter().chain(listed).min_by(f32::total_cmp);
+            let place = list.filter(|_| saved.sent > 0).and_then(|list| list.place(user.id, record?));
+            (record, place, list.map_or(0, |list| list.people))
+        };
+        let average = trf("Your average: {mb}", &[("mb", &shown_mb(saved.mb))]);
         let (title, text) = if !joined {
             let text = if self.ram_board.dropped { "Another PC with this account took your place, or it ran out after a month. Join again to be on the list." } else { "ZenCord measures and sends nothing for this until you join." };
-            (tr("You're not on the leaderboard").to_string(), tr(text).to_string())
+            // (The account can be on another system's list.)
+            (tr("This PC isn't on the leaderboard").to_string(), tr(text).to_string())
         } else if self.do_not_track() {
             (tr("Paused").to_string(), tr("The DoNotTrack plugin is on, so ZenCord doesn't send your average.").to_string())
         } else if saved.minutes < ENOUGH {
             (tr("Measuring your memory").to_string(), trf("{n} of {all} minutes. It counts while ZenCord's window is open.", &[("n", &saved.minutes), ("all", &ENOUGH)]))
-        } else {
+        } else if let Some(record) = record {
             let text = match place {
                 Some(place) => trf("{place} of {people} on {system}", &[("place", &said(place)), ("people", &people), ("system", &System::HERE.name())]),
                 None => tr("You're on the list within a few minutes.").to_string(),
             };
-            (trf("Your average: {mb}", &[("mb", &shown_mb(saved.mb))]), text)
+            (trf("Your record: {mb}", &[("mb", &shown_mb(record))]), format!("{text} · {average}"))
+        } else {
+            (average, tr("Averages below 10 MB only count under “Any number”.").to_string())
         };
         let measuring = (joined && saved.minutes < ENOUGH).then(|| saved.minutes as f32 / ENOUGH as f32);
 
@@ -287,7 +348,7 @@ impl ZenCord {
                 self.ram_board_not_joined(&e);
                 return;
             }
-            let seen = [tr("Your Discord name and profile picture").to_string(), trf("Your average memory use, and that you're on {system}", &[("system", &System::HERE.name())])];
+            let seen = [tr("Your Discord name and profile picture").to_string(), trf("Your lowest average memory use, when it was recorded, and that you're on {system}", &[("system", &System::HERE.name())])];
             let answer = Alert::new("ram_join", tr("Join the RAM Leaderboard?"), Button::primary("Join").loading(busy)).order(egui::Order::Tooltip).show(ctx, t, |ui| {
                 ui.spacing_mut().item_spacing.y = 8.0;
                 let line = |ui: &mut Ui, text: &str| ui.add(egui::Label::new(RichText::new(text).size(16.0).color(t.text_normal)).wrap());
@@ -302,7 +363,7 @@ impl ZenCord {
                 }
                 line(ui, tr("That also shows them, and Discord, that you use ZenCord."));
                 ui.add_space(4.0);
-                let kept = tr("rustcord.app keeps these, your user ID and when your last average came. Nothing else is sent, and leaving deletes it all.");
+                let kept = tr("rustcord.app keeps these and your user ID. Nothing else is sent, and leaving deletes it all.");
                 ui.add(egui::Label::new(RichText::new(kept).size(14.0).color(t.text_muted)).wrap());
             });
             if answer.confirm && !busy {
@@ -358,6 +419,28 @@ fn name_of(person: &Person) -> &str {
     } else {
         &person.name
     }
+}
+
+/// When somebody's record was set, shown `at` a point (by that corner or side of it) while
+/// the pointer is on their `place`. It covers nobody else's.
+fn when(ui: &Ui, t: &Theme, place: Rect, at: (Pos2, Align2), person: &Person) {
+    let (point, side) = at;
+    let Some(day) = crate::dates::local(person.at).filter(|_| person.at > 0) else { return };
+    let id = ui.id().with(("ram_when", person.id.0));
+    if !ui.interact(place, id, Sense::hover()).hovered() {
+        return;
+    }
+    let date = crate::dates::format(&day, crate::dates::Format::LongDateTime);
+    let text = RichText::new(trf("Recorded: {date}", &[("date", &date)])).color(t.text_normal);
+    egui::Area::new(id.with("tip"))
+        .order(egui::Order::Tooltip)
+        .pivot(side)
+        .fixed_pos(point)
+        .constrain(true)
+        .interactable(false)
+        .show(ui.ctx(), |ui| {
+            egui::Frame::popup(ui.style()).show(ui, |ui| ui.add(egui::Label::new(text).extend()));
+        });
 }
 
 /// The first three: the best in the middle, a step higher.
@@ -431,6 +514,7 @@ fn step(ui: &Ui, t: &Theme, card: Rect, place: usize, person: Option<&Person>, m
     let name = super::elide_text_emoji(ui, name_of(person), &medium(16.0), room).into_owned();
     let name_w = super::text_emoji_width(ui, &name, &medium(16.0));
     super::paint_text_emoji(ui, p, pos2(card.center().x - name_w / 2.0, card.bottom() - 54.0), &name, medium(16.0), t.header_primary);
+    when(ui, t, card, (card.center_top() - vec2(0.0, 6.0), Align2::CENTER_BOTTOM), person);
     p.text(pos2(card.center().x, card.bottom() - 28.0), Align2::CENTER_CENTER, shown_mb(person.mb), bold_font(if place == 0 { 18.0 } else { 16.0 }), t.header_primary);
 }
 
@@ -501,14 +585,13 @@ fn rows(ui: &mut Ui, t: &Theme, list: &List, me: Option<Id>) {
     for (i, person) in rest.iter().enumerate() {
         let r = Rect::from_min_size(all.min + vec2(0.0, i as f32 * (ROW_H + ROW_GAP)), vec2(all.width(), ROW_H));
         if r.bottom() > clip.top() && r.top() < clip.bottom() {
-            row(ui, t, r, &format!("#{}", i + 4), person, None, Some(person.id) == me, person.mb / most);
+            row(ui, t, r, &format!("#{}", i + 4), person, Some(person.id) == me, person.mb / most);
         }
     }
 }
 
 /// `bar`: its memory next to the list's most (0: no bar).
-#[allow(clippy::too_many_arguments)]
-fn row(ui: &Ui, t: &Theme, r: Rect, rank: &str, person: &Person, picture: Option<String>, yours: bool, bar: f32) {
+fn row(ui: &Ui, t: &Theme, r: Rect, rank: &str, person: &Person, yours: bool, bar: f32) {
     let p = ui.painter();
     p.rect_filled(r, 8.0, if yours { t.accent.gamma_multiply(0.18) } else { overlay(0.04) });
     if yours {
@@ -516,7 +599,7 @@ fn row(ui: &Ui, t: &Theme, r: Rect, rank: &str, person: &Person, picture: Option
     }
     let rank_w = 64.0;
     p.text(pos2(r.left() + rank_w / 2.0, r.center().y), Align2::CENTER_CENTER, rank, bold_font(15.0), if yours { t.header_primary } else { t.text_muted });
-    let picture = picture.unwrap_or_else(|| person.picture(super::cdn_size(32.0 * ui.ctx().pixels_per_point())));
+    let picture = person.picture(super::cdn_size(32.0 * ui.ctx().pixels_per_point()));
     super::paint_avatar(ui, Rect::from_center_size(pos2(r.left() + rank_w + 16.0, r.center().y), Vec2::splat(32.0)), Some(picture), name_of(person));
     let mb = p.text(pos2(r.right() - 16.0, r.center().y), Align2::RIGHT_CENTER, shown_mb(person.mb), medium(15.0), t.header_primary);
     let mut right = mb.left().min(r.right() - 90.0) - 16.0;
@@ -528,5 +611,6 @@ fn row(ui: &Ui, t: &Theme, r: Rect, rank: &str, person: &Person, picture: Option
     }
     let left = r.left() + rank_w + 16.0 + 16.0 + 12.0;
     let name = super::elide_text_emoji(ui, name_of(person), &medium(16.0), (right - left).max(20.0)).into_owned();
-    super::paint_text_emoji(ui, p, pos2(left, r.center().y), &name, medium(16.0), t.header_primary);
+    let name = super::paint_text_emoji(ui, p, pos2(left, r.center().y), &name, medium(16.0), t.header_primary);
+    when(ui, t, r, (name.right_center() + vec2(12.0, 0.0), Align2::LEFT_CENTER), person);
 }

@@ -645,7 +645,7 @@ fn run(status: &Mutex<Status>, wake: &Receiver<Ask>, ctx: &eframe::egui::Context
         ctx.request_repaint();
     };
     let Ok(runtime) = tokio::runtime::Builder::new_current_thread().enable_all().build() else { return };
-    let Ok(client) = reqwest::Client::builder().timeout(Duration::from_secs(60)).user_agent("ZenCord").build() else { return };
+    let Ok(client) = discord::trust::client().timeout(Duration::from_secs(60)).user_agent("ZenCord").build() else { return };
     if let Some(install) = install {
         install.clean_up();
     }
@@ -774,7 +774,7 @@ pub async fn newest_file(client: &reqwest::Client) -> Option<serde_json::Value> 
     let mut body = Vec::new();
     while let Some(part) = answer.chunk().await.ok()? {
         body.extend_from_slice(&part);
-        // (It's some 50 bytes, and at most 1.5 KB with a message.)
+        // (It's some 50 bytes, and at most 2 KB with a message.)
         if body.len() > 4096 {
             return None;
         }

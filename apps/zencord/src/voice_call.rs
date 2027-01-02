@@ -92,7 +92,8 @@ fn voice_session_changed(joined: &mut Option<String>, ready: Option<&str>) -> bo
 enum OwnState {
     /// About another server's call, or the channel you just switched away from.
     Ignore,
-    /// Another of your devices; `joined`: it is in a voice channel.
+    /// Another of your devices, in this call's server (or in a DM call too);
+    /// `joined`: it is in a voice channel.
     OtherDevice { joined: bool },
     /// You're in no channel.
     Gone,
@@ -102,14 +103,16 @@ enum OwnState {
 
 /// `answered`: Discord has confirmed the join of `channel`.
 fn own_voice_state(guild: Option<Id>, channel: Id, answered: bool, my_session: Option<&str>, d: &Value) -> OwnState {
+    // (Two of your devices can each be in a call, as long as it isn't in the
+    // same server, nor both in DMs. This one goes on then, as Discord's app.)
+    if Id::from_value(&d["guild_id"]) != guild {
+        return OwnState::Ignore;
+    }
     // Another of your devices (the official app on your phone…) has its own
     // voice state: only this session's is about this call.
     let at = Id::from_value(&d["channel_id"]);
     if matches!((d["session_id"].as_str(), my_session), (Some(s), Some(mine)) if s != mine) {
         return OwnState::OtherDevice { joined: at.is_some() };
-    }
-    if Id::from_value(&d["guild_id"]) != guild {
-        return OwnState::Ignore;
     }
     match at {
         None => OwnState::Gone,
@@ -164,6 +167,8 @@ pub struct VoiceSession {
     pub pings: VecDeque<(Instant, u32)>,
     /// The connection stats popover is open.
     pub stats_open: bool,
+    /// Everybody's face shows, not only the one row (`ui/call_faces.rs`).
+    pub faces_open: bool,
     alone_since: Option<Instant>,
     quality: quality::Quality,
     /// When the call connected (the call view's timer).
@@ -176,6 +181,9 @@ pub struct VoiceSession {
     pub gateway_session: Option<String>,
     /// The outgoing bitrate last handed to the call (`voice_bitrate`).
     pub bitrate_sent: Option<u32>,
+    /// Your camera was on in this channel when the connection went: it goes on again with
+    /// the next one. (A moderator's move to another channel leaves it off.)
+    camera_back: Option<Id>,
 }
 
 /// What a call that isn't up has to do now ([`VoiceSession::step`]).
@@ -216,12 +224,14 @@ impl VoiceSession {
             speaking: HashSet::new(),
             pings: VecDeque::with_capacity(PING_HISTORY),
             stats_open: false,
+            faces_open: false,
             alone_since: None,
             quality: Default::default(),
             connected_at: None,
             phase: "",
             gateway_session,
             bitrate_sent: None,
+            camera_back: None,
         }
     }
 
@@ -365,7 +375,7 @@ fn explain_failure(reason: &str) -> String {
 }
 
 /// "c-lhr09-6118dde8.discord.media:443" → "c-lhr09-6118dde8" (the name Discord shows).
-fn endpoint_name(endpoint: &str) -> String {
+pub(crate) fn endpoint_name(endpoint: &str) -> String {
     let host = endpoint.trim().trim_start_matches("wss://");
     let host = host.split([':', '/']).next().unwrap_or(host);
     host.strip_suffix(".discord.media").unwrap_or(host).to_string()
@@ -560,9 +570,14 @@ pub struct VoicePrefs {
     pub message_previews_off: HashSet<u64>,
     /// "Don't ask again" ticked in the "Are you sure?" that hiding your own camera asks.
     pub skip_hide_own_video_alert: bool,
+    pub warn_before_switch: bool,
     /// Voice & Video "Stream Info Overlay" turned off: no Stream Info card on a hovered stream.
     pub hide_stream_info: bool,
     pub stream_statistics: bool,
+    /// "Click for Grid View": a click on the stage's stream or camera goes back to the grid.
+    pub click_for_grid: bool,
+    /// "Double-Click for Full Screen", on the stage's stream or camera.
+    pub double_click_full_screen: bool,
     /// Soundboard Volume (0–100 %): how loud sounds play for you.
     pub soundboard_volume: f32,
     /// How often you played each sound (the picker's "Frequently Used").
@@ -571,10 +586,12 @@ pub struct VoicePrefs {
     /// voice activity. The key is a Windows virtual-key code (0: not set yet).
     pub push_to_talk: bool,
     pub ptt_key: u32,
+    /// Push to Talk's release delay (ms): how long you keep sending after letting go.
+    pub ptt_release_ms: u32,
     /// System > Custom Keybinds: Push to Mute, Toggle Mute, Toggle Deafen,
     /// Toggle Screen Share and Toggle Streamer Mode (Windows), a virtual key (a
-    /// mouse button too) with `overlay::MOD_*` modifier bits, as recorded by
-    /// `hotkey::toggle_combo_pressed`; key 0: not set.
+    /// mouse button too) with `overlay::MOD_*` modifier bits (and a second
+    /// key), as `hotkey::Recording` records them; key 0: not set.
     pub push_to_mute_key: u32,
     pub push_to_mute_mods: u32,
     pub toggle_mute_key: u32,
@@ -682,12 +699,16 @@ impl Default for VoicePrefs {
             show_non_video: true,
             message_previews_off: Default::default(),
             skip_hide_own_video_alert: false,
+            warn_before_switch: true,
             hide_stream_info: false,
             stream_statistics: false,
+            click_for_grid: true,
+            double_click_full_screen: true,
             soundboard_volume: 100.0,
             sound_uses: Default::default(),
             push_to_talk: false,
             ptt_key: 0,
+            ptt_release_ms: crate::hotkey::RELEASE_DEFAULT_MS,
             push_to_mute_key: 0,
             push_to_mute_mods: 0,
             toggle_screen_share_key: 0,
@@ -798,7 +819,6 @@ impl VoicePrefs {
         (key != 0).then_some((key, mods))
     }
 
-    #[cfg(windows)]
     pub fn set_toggle_key(&mut self, which: crate::hotkey::Toggle, combo: Option<(u32, u32)>) {
         let (key, mods) = combo.unwrap_or((0, 0));
         match which {
@@ -941,9 +961,25 @@ pub fn system_default_name() -> &'static str {
     }
 }
 
+/// Whether Discord asks "Are you sure?" before moving from the `current` call
+/// to `target`, in the server whose inactive channel is `afk`: coming back
+/// from there needs no question.
+fn ask_to_switch(current: Option<Id>, target: Id, afk: Option<Id>, warn: bool) -> bool {
+    warn && current.is_some_and(|from| from != target && Some(from) != afk)
+}
+
+fn ring_label(me: Id, user: Id, recipient: bool, present: &[Id], ringing: &[Id]) -> Option<&'static str> {
+    if me == user || !recipient || present.contains(&user) {
+        return None;
+    }
+    Some(if ringing.contains(&user) { "Stop Ringing" } else { "Ring" })
+}
+
 /// Voice state outside a call: the preferences, the device list, the mic
 /// test and the call view's device menu.
 pub struct VoiceUi {
+    // Origin, destination and the state of "Don't ask again".
+    switch: Option<(Id, Id, bool)>,
     pub prefs: VoicePrefs,
     /// Microphones and speakers, listed in the background.
     pub devices: Option<voice::AudioDevices>,
@@ -972,7 +1008,7 @@ impl VoiceUi {
     /// Saved preferences, applied to the voice engine at once.
     pub fn load() -> Self {
         let prefs = Self::path().and_then(|p| std::fs::read_to_string(p).ok()).and_then(|s| serde_json::from_str(&s).ok()).unwrap_or_default();
-        let ui = Self { prefs, devices: None, listed_at: None, listing: None, mic_test: None, meter: -100.0, test_deafened: false, menu: None, menu_drawn: 0, hide_own_video_alert: None };
+        let ui = Self { prefs, devices: None, listed_at: None, listing: None, mic_test: None, meter: -100.0, test_deafened: false, menu: None, menu_drawn: 0, hide_own_video_alert: None, switch: None };
         ui.apply();
         ui
     }
@@ -984,6 +1020,7 @@ impl VoiceUi {
         voice::set_fullscreen_fix(self.prefs.fullscreen_fix);
         // (Push to Talk without a key yet would mute you for good: voice activity until one is set.)
         crate::hotkey::set_push_to_talk((self.prefs.push_to_talk && self.prefs.ptt_key != 0).then_some(self.prefs.ptt_key));
+        crate::hotkey::set_release_delay(self.prefs.ptt_release_ms);
         let toggle = |which| self.prefs.toggle_key(which).filter(|_| !self.prefs.toggle_is_push_to_talk(which));
         crate::hotkey::set_toggle_keys(crate::hotkey::Toggle::ALL.map(toggle));
     }
@@ -1226,7 +1263,7 @@ impl ZenCord {
         self.calls.insert(channel, DmCall { ringing, region });
         // The call you started exists now: ring the others (Discord's client
         // does it here too).
-        if name == "CALL_CREATE" && self.ring_when_connected == Some(channel) {
+        if name == "CALL_CREATE" && self.ring_when_connected == Some(channel) && self.voice.as_ref().is_some_and(|v| v.channel == channel) {
             self.ring_call(channel);
         }
     }
@@ -1290,6 +1327,27 @@ impl ZenCord {
         self.ring_when_connected = ring.then_some(channel);
     }
 
+    pub(crate) fn ring_action(&self, user: Id) -> Option<(Id, &'static str)> {
+        let channel = self.voice.as_ref().filter(|v| v.guild.is_none())?.channel;
+        let recipient = self.store.channels.get(&channel)?.recipients.iter().any(|u| u.id == user);
+        let present = self.store.voice.get(&channel).map_or(&[][..], Vec::as_slice);
+        let ringing = self.calls.get(&channel).map_or(&[][..], |c| c.ringing.as_slice());
+        let label = ring_label(self.store.me_id()?, user, recipient, present, ringing)?;
+        if label == "Ring" && self.store.shunned(user).0 {
+            return None;
+        }
+        Some((channel, label))
+    }
+
+    pub(crate) fn ring_person(&mut self, channel: Id, user: Id) {
+        let Some((current, label)) = self.ring_action(user) else { return };
+        if current != channel || self.demo || crate::diagnostics::dev_var_os("ZENCORD_DEV_CALL").is_some() {
+            return;
+        }
+        let action = if label == "Ring" { "ring" } else { "stop-ringing" };
+        self.api(&format!("call-{action}"), reqwest::Method::POST, format!("/channels/{channel}/call/{action}"), Some(serde_json::json!({ "recipients": [user.to_string()] })));
+    }
+
     /// Ring the others in the call you started.
     fn ring_call(&mut self, channel: Id) {
         self.ring_when_connected = None;
@@ -1319,7 +1377,7 @@ impl ZenCord {
         let in_voice = self.voice.as_ref().map(|v| v.channel);
         self.calls
             .iter()
-            .filter(|(channel, call)| call.ringing.contains(&me) && in_voice != Some(**channel) && !self.dismissed_calls.contains(*channel))
+            .filter(|(channel, call)| call.ringing.contains(&me) && !self.switching_to(**channel) && in_voice != Some(**channel) && !self.dismissed_calls.contains(*channel))
             .map(|(channel, _)| *channel)
             .min()
     }
@@ -1328,7 +1386,9 @@ impl ZenCord {
     pub fn accept_call(&mut self, channel: Id) {
         self.dismissed_calls.remove(&channel);
         self.join_voice(channel);
-        self.open_call_view();
+        if self.voice.as_ref().is_some_and(|v| v.channel == channel) {
+            self.open_call_view();
+        }
     }
 
     /// Decline: Discord stops ringing this account (the call itself goes on).
@@ -1384,6 +1444,7 @@ impl ZenCord {
             match self.voice.as_ref() {
                 Some(v) if v.channel == channel && v.connected => self.ring_call(channel),
                 Some(v) if v.channel == channel => {}
+                _ if self.switching_to(channel) => {}
                 _ => self.ring_when_connected = None,
             }
         }
@@ -1397,7 +1458,7 @@ impl ZenCord {
                 }
                 Some(v) if v.channel == channel => {}
                 // (Not joined yet: Discord is being asked first.)
-                _ if self.call_check.is_some_and(|(asked, _)| asked == channel) => {}
+                _ if self.switching_to(channel) || self.call_check.is_some_and(|(asked, _)| asked == channel) => {}
                 _ => self.camera_when_connected = None,
             }
         }
@@ -1442,7 +1503,7 @@ impl ZenCord {
         // Notifications → Sounds: Incoming Ring, and the switch for all sounds.
         let ring = ring.filter(|c| *c != crate::audio::Cue::Ringing || self.prefs.quiet.calls || !self.prefs.quiet.now());
         let ring = ring.filter(|c| self.prefs.sounds_allowed() && (*c != crate::audio::Cue::Ringing || self.prefs.sound_ring) && !self.prefs.muted_cues.iter().any(|m| m == c.name()));
-        self.audio.set_ring(ring, ring.map_or(0.0, |cue| self.cue_volume(cue)));
+        self.ring_with(ring);
         self.check_alone();
     }
 
@@ -1581,6 +1642,7 @@ impl ZenCord {
         self.do_not_track_was = on;
         if on {
             self.rpc_activities.clear();
+            self.joinable_games.clear();
             // (Now, whatever `sync_rpc_presence`'s limit says.)
             self.rpc_sends.clear();
             // HideActivities clears CustomRPC in the backend too.
@@ -1609,6 +1671,10 @@ impl ZenCord {
         let share = self.sharing_activity();
         let mut now: Vec<(String, serde_json::Value)> = if share { self.rpc_activities.values().rev().take(MAX_GAMES).cloned().collect() } else { Vec::new() };
         now.reverse();
+        let (friends, voice_channel) = (self.discord_setting("allow_activity_party_privacy_friends", true), self.discord_setting("allow_activity_party_privacy_voice_channel", true));
+        for (_, activity) in &mut now {
+            crate::rpc::open_to(activity, friends, voice_channel);
+        }
         if self.rpc_sent.as_ref() == Some(&now) {
             self.rpc_due = None;
             return;
@@ -1738,7 +1804,7 @@ impl ZenCord {
     /// Why Discord wouldn't let you into a voice channel. It doesn't answer
     /// such a join at all: ZenCord kept asking, and each try looked like
     /// being thrown out of the call.
-    fn join_refused(&self, channel: Id) -> Option<&'static str> {
+    pub(crate) fn join_refused(&self, channel: Id) -> Option<&'static str> {
         let ch = self.store.channels.get(&channel)?;
         if ch.guild_id.is_some_and(|g| self.held_by_timeout(g).is_some()) {
             return Some(crate::i18n::tr("You can not chat, reply, react, or join voice channels during timeout."));
@@ -1752,6 +1818,41 @@ impl ZenCord {
     /// Join (or switch to) a voice channel. Clicking the channel you're
     /// already in opens the call view.
     pub fn join_voice(&mut self, channel: Id) {
+        self.join_voice_inner(channel, false);
+    }
+
+    pub(crate) fn switching_to(&self, channel: Id) -> bool {
+        self.voice_ui.switch.is_some_and(|(_, to, _)| to == channel)
+    }
+
+    pub(crate) fn switch_voice_ui(&mut self, ctx: &egui::Context) {
+        let Some((from, to, mut skip)) = self.voice_ui.switch else { return };
+        if self.voice.as_ref().map(|v| v.channel) != Some(from) || !self.store.channels.contains_key(&to) {
+            self.voice_ui.switch = None;
+            return;
+        }
+        let name = self.store.channel_name(to);
+        let text = crate::i18n::trf("Looks like you're in another voice channel. Are you sure you want to switch to {channel}?", &[("channel", &name)]);
+        let button = crate::ui::button::Button::primary("Switch");
+        let answer = crate::ui::button::Alert::new("switch_voice", crate::i18n::tr("Switch Channels"), button).subtitle(&text).enter_confirms().show(ctx, &self.theme, |ui| {
+            ui.checkbox(&mut skip, crate::i18n::tr("Don't ask again"));
+        });
+        self.voice_ui.switch = None;
+        if answer.confirm {
+            if skip {
+                self.voice_ui.prefs.warn_before_switch = false;
+                self.voice_ui.changed();
+            }
+            self.join_voice_inner(to, true);
+            if self.voice.as_ref().is_some_and(|v| v.channel == to && v.guild.is_none()) {
+                self.open_call_view();
+            }
+        } else if !answer.cancel {
+            self.voice_ui.switch = Some((from, to, skip));
+        }
+    }
+
+    pub(crate) fn join_voice_inner(&mut self, channel: Id, confirmed: bool) {
         // The screenshot aid never touches the account's real voice connection.
         if crate::diagnostics::dev_var_os("ZENCORD_DEV_CALL").is_some() {
             log::info!("voice: ZENCORD_DEV_CALL is set; not joining {channel}");
@@ -1773,8 +1874,6 @@ impl ZenCord {
         }
         // (Picking a voice channel is using Discord, for being away.)
         crate::presence::active();
-        // (A Stage's audience sends nothing from the mic, from the start.)
-        self.stage_ui_joining(channel);
         let guild = self.store.channels.get(&channel).and_then(|c| c.guild_id);
         // A server you're previewing can't be talked in (Discord's client
         // allows a lurker no Connect).
@@ -1790,6 +1889,16 @@ impl ZenCord {
             self.toast(why, true);
             return;
         }
+        if let Some(v) = &self.voice {
+            let afk = guild.and_then(|g| self.store.guilds.get(&g)).and_then(|g| g.guild.afk_channel_id);
+            if !confirmed && ask_to_switch(v.connected.then_some(v.channel), channel, afk, self.voice_ui.prefs.warn_before_switch) {
+                self.voice_ui.switch = Some((v.channel, channel, false));
+                return;
+            }
+        }
+        self.voice_ui.switch = None;
+        // (A Stage's audience sends nothing from the mic, from the start.)
+        self.stage_ui_joining(channel);
         if self.voice.is_some() {
             // Streams belong to the channel you're leaving.
             self.end_streams();
@@ -2093,6 +2202,7 @@ impl ZenCord {
                 log::info!("voice: moved to channel {channel}");
                 self.backend.send(Command::VoiceMoved(channel));
             }
+            (self.camera.on, self.camera.pending) = (None, false);
             self.end_streams();
             self.voice_cue(crate::audio::Cue::UserMoved);
         }
@@ -2113,6 +2223,9 @@ impl ZenCord {
         v.started = true;
         v.connected = false;
         v.dropped = false;
+        if self.camera.on.is_some() || self.camera.pending {
+            v.camera_back = Some(v.channel);
+        }
         // The join timeout counts from this connection attempt (a voice server move
         // mid-call starts a new one).
         v.joined_at = Instant::now();
@@ -2148,6 +2261,9 @@ impl ZenCord {
         v.session_id = None;
         v.server = None;
         v.speaking.clear();
+        if self.camera.on.is_some() || self.camera.pending {
+            v.camera_back = Some(v.channel);
+        }
         v.rejoin = Some(Rejoin { due: Instant::now() + wait, left_at: None, departed: false, why });
         self.backend.send(Command::VoiceDisconnect);
         // Streams ride on the call: they end with it (rejoin, then share again).
@@ -2244,9 +2360,13 @@ impl ZenCord {
                 let first = v.connected_at.is_none();
                 v.connected_at.get_or_insert_with(Instant::now);
                 v.up_since = Some(Instant::now());
+                let camera_back = v.camera_back.take() == Some(v.channel);
                 if first {
                     self.voice_cue(crate::audio::Cue::Join);
                     self.entrance_sound();
+                }
+                if camera_back && self.camera.on.is_none() && !self.camera.pending {
+                    self.start_camera();
                 }
             }
             voice::VoiceEvent::Speaking { user_id, speaking } => {
@@ -2437,6 +2557,7 @@ impl ZenCord {
             ui.painter().text(pos2(row.left() + 6.0, row.center().y), Align2::LEFT_CENTER, format!("Connected for {time}"), FontId::monospace(12.0), t.text_muted);
             ui.ctx().request_repaint_after(Duration::from_secs(1));
         }
+        self.call_faces(ui, t);
         // Discord's row of call buttons under it: camera, Share Your Screen and the
         // Soundboard (Activities aren't in ZenCord, so they aren't shown).
         ui.add_space(7.0);
@@ -2550,7 +2671,8 @@ impl ZenCord {
                         }
                         ui.add_space(2.0);
                         let ms = |v: Option<u64>| v.map_or_else(|| "–".to_string(), |v| format!("{v} ms"));
-                        for (name, value) in [(crate::i18n::tr("Average ping"), ms(average)), (crate::i18n::tr("Last ping"), ms(last.map(u64::from)))] {
+                        let loss = v.quality.loss().map_or_else(|| "–".to_string(), |loss| format!("{loss:.1}%"));
+                        for (name, value) in [(crate::i18n::tr("Average ping"), ms(average)), (crate::i18n::tr("Last ping"), ms(last.map(u64::from))), (crate::i18n::tr("Outbound packet loss rate"), loss)] {
                             ui.horizontal(|ui| {
                                 ui.spacing_mut().item_spacing.x = 4.0;
                                 ui.label(RichText::new(crate::i18n::trf("{name}:", &[("name", &name)])).size(13.0).color(t.text_muted));
@@ -2667,8 +2789,28 @@ fn ping_graph(ui: &mut Ui, t: &Theme, pings: &[(Instant, u32)]) {
 mod tests {
     use super::*;
 
+    #[test]
+    fn switching_from_another_call_requires_confirmation() {
+        assert!(!ask_to_switch(None, Id(2), None, true));
+        assert!(!ask_to_switch(Some(Id(2)), Id(2), None, true));
+        assert!(!ask_to_switch(Some(Id(1)), Id(2), None, false));
+        assert!(ask_to_switch(Some(Id(1)), Id(2), Some(Id(3)), true));
+        // (Back from the server's inactive channel.)
+        assert!(!ask_to_switch(Some(Id(1)), Id(2), Some(Id(1)), true));
+    }
+
+    #[test]
+    fn only_absent_recipients_can_be_rung() {
+        let (me, them) = (Id(1), Id(2));
+        assert_eq!(ring_label(me, me, true, &[], &[]), None);
+        assert_eq!(ring_label(me, them, false, &[], &[]), None);
+        assert_eq!(ring_label(me, them, true, &[them], &[them]), None);
+        assert_eq!(ring_label(me, them, true, &[], &[]), Some("Ring"));
+        assert_eq!(ring_label(me, them, true, &[], &[them]), Some("Stop Ringing"));
+    }
+
     fn voice_ui() -> VoiceUi {
-        VoiceUi { prefs: VoicePrefs::default(), devices: None, listed_at: None, listing: None, mic_test: None, meter: -100.0, test_deafened: false, menu: None, menu_drawn: 0, hide_own_video_alert: None }
+        VoiceUi { prefs: VoicePrefs::default(), devices: None, listed_at: None, listing: None, mic_test: None, meter: -100.0, test_deafened: false, menu: None, menu_drawn: 0, hide_own_video_alert: None, switch: None }
     }
 
     #[test]
@@ -2779,8 +2921,14 @@ mod tests {
         assert_eq!(read(false, state(1, Some(10), "mine")), OwnState::In(here));
         // Switching servers: leaving the old one isn't the end of the new call.
         assert_eq!(read(false, state(2, None, "mine")), OwnState::Ignore);
-        assert_eq!(read(true, state(2, Some(20), "phone")), OwnState::OtherDevice { joined: true });
+        // Another device: only a call in the same server takes this one's place.
+        assert_eq!(read(true, state(1, Some(11), "phone")), OwnState::OtherDevice { joined: true });
         assert_eq!(read(true, state(1, None, "phone")), OwnState::OtherDevice { joined: false });
+        assert_eq!(read(true, state(2, Some(20), "phone")), OwnState::Ignore);
+        // Two DM calls are one too many as well.
+        let dm = |guild: Option<Id>| own_voice_state(guild, here, true, Some("mine"), &serde_json::json!({ "guild_id": null, "channel_id": "30", "session_id": "phone" }));
+        assert_eq!(dm(None), OwnState::OtherDevice { joined: true });
+        assert_eq!(dm(guild), OwnState::Ignore);
     }
 
     #[test]

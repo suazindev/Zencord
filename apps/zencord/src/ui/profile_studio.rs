@@ -75,6 +75,8 @@ impl ZenCord {
             Ok(old) => old,
             Err(e) => return self.toast(trf("Couldn't update your profile: {error}", &[("error", &e)]), true),
         };
+        // (A banner alone leaves the colours there, which may be FakeProfileThemes'.)
+        let look = look.map(|l| Look { colors: l.colors.or_else(|| studio::read(&old).and_then(|o| o.colors)), ..l });
         let bio = studio::join(studio::split(&old).0, &look.map(|l| l.code()).unwrap_or_default());
         if bio == old {
             return self.toast_success(tr("Your profile is already like that."));

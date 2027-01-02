@@ -108,6 +108,7 @@ enum Act {
     StreamAudio,
     StreamStatistics,
     StreamFullscreen(Id),
+    PopStream(Id),
     /// Stream Zoom and Fit stream to container: (streamer, zoom, cover).
     StreamView(Id, f32, bool),
     WatchStream(Id),
@@ -118,6 +119,7 @@ enum Act {
     /// "Focus This Person" / "Unfocus This Person".
     Focus(Id),
     MoveTo(Id, Id),
+    Ring(Id, Id),
     Profile(Id),
     Mention(Id),
     Message(Id),
@@ -323,7 +325,8 @@ pub fn paint_slider(ui: &mut Ui, t: &Theme, id: egui::Id, track: Rect, value: &m
 
 pub fn paint_slider_fmt(ui: &mut Ui, t: &Theme, id: egui::Id, track: Rect, value: &mut f32, max: f32, text: impl Fn(f32) -> String) -> (bool, bool) {
     paint_slider_bar(ui, id, track, value, max, text, |p, bar, x| {
-        p.rect_filled(bar, 2.0, t.bg_tertiary.lerp_to_gamma(Color32::WHITE, 0.08));
+        // (Discord's --slider-track-background, within a few shades.)
+        p.rect_filled(bar, 2.0, t.interactive_muted);
         p.rect_filled(bar.with_max_x(x), 2.0, t.accent);
     })
 }
@@ -369,6 +372,10 @@ fn paint_slider_bar(ui: &mut Ui, id: egui::Id, track: Rect, value: &mut f32, max
             }
         }
     }
+    if let Some(v) = super::slider_keys::moved(ui, &resp, *value, max) {
+        *value = v;
+        changed = true;
+    }
     let frac = (*value / max).clamp(0.0, 1.0);
     let bar = Rect::from_center_size(track.center(), vec2(track.width(), 4.0));
     let x = travel.left() + frac * travel.width();
@@ -377,7 +384,7 @@ fn paint_slider_bar(ui: &mut Ui, id: egui::Id, track: Rect, value: &mut f32, max
     let knob = pos2(x, track.center().y);
     p.circle_filled(knob + vec2(0.0, 1.0), 8.5, Color32::from_black_alpha(70));
     p.circle_filled(knob, 8.0, Color32::WHITE);
-    if resp.hovered() || resp.dragged() {
+    if resp.hovered() || resp.dragged() || super::slider_keys::held(&resp) {
         // The value in a dark bubble over the grabber.
         let tip = ui.ctx().layer_painter(egui::LayerId::new(Order::Tooltip, id.with("tip")));
         let g = tip.layout_no_wrap(text(*value), label_font(), Color32::WHITE);
@@ -385,7 +392,7 @@ fn paint_slider_bar(ui: &mut Ui, id: egui::Id, track: Rect, value: &mut f32, max
         tip.rect_filled(bubble, 6.0, Color32::from_rgb(0x11, 0x12, 0x14));
         tip.galley(bubble.center() - g.size() / 2.0, g, Color32::WHITE);
     }
-    (changed, resp.drag_stopped() || resp.clicked())
+    (changed, super::slider_keys::let_go(&resp))
 }
 
 /// "Input Level": Discord's tick meter, green up to the microphone level.
@@ -495,16 +502,12 @@ impl ZenCord {
         let show_non_video = self.voice_ui.prefs.show_non_video;
         let can_change_stream = self.can_change_stream();
         let call_channel = self.voice.as_ref().map(|v| v.channel);
-        let can_invite = call_channel
-            .and_then(|c| self.store.channels.get(&c))
-            .and_then(|c| c.guild_id)
-            .is_some_and(|g| self.store.has_perm(g, permissions::CREATE_INSTANT_INVITE));
+        let can_invite = call_channel.is_some_and(|c| self.store.allowed_in(c, permissions::CREATE_INSTANT_INVITE));
         // Someone in voice: what you may do to them.
         let me = self.store.me_id();
         let (user_ctx, mod_perms) = match kind {
             VoiceMenuKind::User(uid, channel) => {
-                let gid = self.voice_guild(channel);
-                let perm = |p: u64| gid.is_some_and(|g| self.store.has_perm(g, p));
+                let perm = |p: u64| self.store.allowed_in(channel, p);
                 let flags = self.store.voice_flags_in(channel, uid);
                 (
                     Some((uid, Some(uid) == me, self.voice_ui.user_volume(uid), self.voice_ui.locally_muted(uid), flags)),
@@ -729,6 +732,9 @@ impl ZenCord {
                             if check_row(ui, &t, "Show stream statistics", statistics).clicked() {
                                 acts.push(Act::StreamStatistics);
                             }
+                            if item_row(ui, &t, None, "Pop Out Stream", false).clicked() {
+                                acts.push(Act::PopStream(streamer));
+                            }
                             if check_row(ui, &t, "Mute", stream_muted).clicked() {
                                 acts.push(Act::StreamMute(streamer));
                             }
@@ -766,14 +772,17 @@ impl ZenCord {
                             }
                         }
                         VoiceMenuKind::OwnStream => {
-                            // Discord's order. Its Pop Out Stream, More Options and View
-                            // Stream Preview have nothing to open here.
                             let Some(own) = &own_stream else { return };
                             if item_row(ui, &t, Some(crate::golive::SCREEN), "Stop Streaming", true).clicked() {
                                 acts.push(Act::StopStreaming);
                             }
                             if check_row(ui, &t, "Show stream statistics", statistics).clicked() {
                                 acts.push(Act::StreamStatistics);
+                            }
+                            if let Some(uid) = me {
+                                if item_row(ui, &t, None, "Pop Out Stream", false).clicked() {
+                                    acts.push(Act::PopStream(uid));
+                                }
                             }
                             own_stream_rows(ui, &t, own, &mut acts, &mut new_sub, &mut clear_sub);
                         }
@@ -825,6 +834,11 @@ impl ZenCord {
                             }
                             if item_row(ui, &t, None, "Mention", false).clicked() {
                                 acts.push(Act::Mention(uid));
+                            }
+                            if let Some((channel, label)) = self.ring_action(uid).filter(|(c, _)| kind == VoiceMenuKind::User(uid, *c)) {
+                                if item_row(ui, &t, None, label, false).clicked() {
+                                    acts.push(Act::Ring(channel, uid));
+                                }
                             }
                             if !is_me && item_row(ui, &t, None, "Message", false).clicked() {
                                 acts.push(Act::Message(uid));
@@ -1143,6 +1157,10 @@ impl ZenCord {
                 Act::UserVolume(uid, v, done) => self.set_user_volume(uid, v, done),
                 Act::StreamVolume(uid, v, done) => self.set_watch_volume(uid, v / 100.0, done),
                 Act::StreamView(uid, zoom, cover) => self.set_watch_view(uid, zoom, cover),
+                Act::PopStream(uid) => {
+                    self.pop_stream(uid);
+                    close = true;
+                }
                 Act::StreamFullscreen(uid) => {
                     self.toggle_watch_fullscreen(uid);
                     close = true;
@@ -1165,6 +1183,10 @@ impl ZenCord {
                     if let Some((Some(g), from)) = place {
                         self.move_member(g, uid, from, to);
                     }
+                    close = true;
+                }
+                Act::Ring(channel, uid) => {
+                    self.ring_person(channel, uid);
                     close = true;
                 }
                 Act::Profile(uid) => {

@@ -48,13 +48,17 @@ mod bad_domains;
 mod deep_links;
 mod safe_mode;
 mod demo;
+#[cfg(any(debug_assertions, feature = "dev-hooks"))]
+mod dev_watch;
 mod desktop_icon;
 mod diagnostics;
 mod discord_fonts;
 mod emoji;
 mod emoji_data;
+mod emoji_names;
 mod features;
 mod file_dialog;
+mod game_join;
 mod games;
 mod live_picture;
 mod login_view;
@@ -69,12 +73,14 @@ mod overlay;
 mod lottie;
 mod narrator;
 mod palette;
+mod passkey;
 mod paths;
 mod play_time;
 mod picture_text;
 mod presence;
 mod shortcodes;
 mod spellcheck;
+mod statuses;
 mod hibernate;
 mod highlight;
 mod gifts;
@@ -83,6 +89,7 @@ mod hotkey;
 #[cfg(target_os = "linux")]
 mod linux;
 mod markdown;
+mod mcp;
 mod media_copy;
 mod store;
 mod stream_still;
@@ -134,6 +141,11 @@ fn app_icon() -> egui::IconData {
 }
 
 fn main() -> eframe::Result<()> {
+    // Started by an AI app, to use the ZenCord that is open: no window, no
+    // log and no files of its own.
+    if deep_links::flag("--mcp") {
+        mcp::bridge::run();
+    }
     // Before anything (the log, the saved accounts) is written there.
     cache::make_folders_private();
     #[cfg(target_os = "linux")]
@@ -174,6 +186,9 @@ fn main() -> eframe::Result<()> {
     }
     diagnostics::tune_allocator();
     diagnostics::init();
+    // (Beside the start, which it would hold up by a few ms.)
+    #[cfg(windows)]
+    std::thread::spawn(voice::note_what_started_this);
     #[cfg(target_os = "linux")]
     linux::init();
     diagnostics::close_other_instances();
@@ -186,7 +201,8 @@ fn main() -> eframe::Result<()> {
     // (Asked for now, while the key that asks for it is still held.)
     let safe = safe_mode::on();
     let demo = deep_links::flag("--demo");
-    if deep_links::flag(app::OPENGL) {
+    let saved = features::WindowPrefs::load(paths::config_dir().as_deref());
+    if deep_links::flag(app::OPENGL) || saved.opengl() {
         eframe::OPENGL.store(true, std::sync::atomic::Ordering::Relaxed);
     }
     // The graphics card, the network thread and the saved login's session
@@ -210,7 +226,7 @@ fn main() -> eframe::Result<()> {
     // window's traffic lights, over the left end of that bar. On Windows it
     // can be Windows' own instead (see window_frame.rs).
     #[cfg(not(target_os = "macos"))]
-    let viewport = viewport.with_decorations(cfg!(windows) && features::windows_title_bar(paths::config_dir().as_deref()));
+    let viewport = viewport.with_decorations(saved.windows_title_bar());
     #[cfg(target_os = "macos")]
     let viewport = viewport.with_fullsize_content_view(true).with_titlebar_shown(false).with_title_shown(false);
     // (Windows' can turn see-through at any time, see backdrop.rs.)

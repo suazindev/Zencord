@@ -9,7 +9,7 @@ Cliente de Discord para Windows 10 y 11, escrito en Rust. Ligero, en rojo, con b
 
 ## Descargar
 
-**[Descargar ZenCord 1.0.0](https://github.com/suazindev/zencord/raw/main/descargas/ZenCord-Instalador.exe)** (86 MB)
+**[Descargar ZenCord 1.1.0](https://github.com/suazindev/zencord/raw/main/descargas/ZenCord-Instalador.exe)** (94 MB)
 
 1. Abre `ZenCord-Instalador.exe`.
 2. El programa no está firmado, así que Windows puede avisar de que no reconoce al editor. Para seguir, pulsa **Más información > Ejecutar de todas formas**.
@@ -30,6 +30,7 @@ Get-FileHash .\ZenCord-Instalador.exe
 - **Directos en 4K a tamaño completo**, sin reducirlos a 1440p.
 - **Compartir en 1440p o 4K:** con el plugin FakeNitro puedes elegir esas calidades. Discord decide el bitrate y puede no aceptarlas sin Nitro. Saltarse esos límites también va contra sus normas.
 - Plugins incluidos, temas de Vencord y BetterDiscord (sus colores, no su diseño) y CSS propio.
+- Importa tus plugins de Vencord, guarda varios perfiles y pon tu propio tono de llamada.
 - Cinco iconos para la aplicación e interfaz en español y otros idiomas.
 
 | | |
